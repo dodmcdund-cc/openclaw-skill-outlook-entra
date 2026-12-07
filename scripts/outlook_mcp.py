@@ -28,12 +28,13 @@ serveur, dans n'importe quel type de session. C'est volontaire et définitif.
 
 Outils lecture :
   list_folders        — dossiers mail + nombre de messages
-  list_messages       — derniers messages d'un dossier
-  get_message         — détail d'un message (corps en Markdown)
+  list_messages       — derniers messages d'un dossier (avec destinataires À / CC)
+  get_message         — détail d'un message (corps Markdown ou HTML brut)
   search_messages     — recherche dans les mails
   list_events         — événements du calendrier
   list_contacts       — contacts
   list_attachments    — pièces jointes d'un message
+  download_attachment — écrit une pièce jointe sur le disque (aucune écriture Graph)
   get_profile         — profil utilisateur
   list_drafts         — brouillons existants
   get_draft           — contenu d'un brouillon
@@ -47,7 +48,12 @@ Usage (stdio) :
   .venv/bin/python scripts/outlook_mcp.py
 """
 
+import base64
+import json
+import os
+import re
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -61,6 +67,21 @@ import outlook_token as ot
 
 GRAPH_BASE = ot.GRAPH_BASE
 TIMEOUT = ot.REQUEST_TIMEOUT
+
+# ── Constantes de sélection Graph ─────────────────────────────────────────────
+# Les destinataires (À / CC) sont indispensable pour répondre à « ce mail est-il
+# parti à un certain domaine ? » : sans eux, impossible de filtrer un envoi.
+MESSAGE_SELECT = ("id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+                  "isRead,hasAttachments")
+MESSAGE_DETAIL_SELECT = ("id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+                          "isRead,body,hasAttachments,webLink")
+
+# ── Garde-fou pièces jointes ─────────────────────────────────────────────────
+# Plafond de téléchargement : au-delà, l'outil refuse (les mails Outlook peuvent
+# porter des pièces jointes de plusieurs dizaines de Mo).
+MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024  # 30 Mo
+# Dossier dédié par défaut, sous le répertoire temporaire du système.
+ATTACHMENT_TMP_DIRNAME = "outlook-mcp-attachments"
 
 # ── Garde-fou : aucun envoi ──────────────────────────────────────────────────
 # L'API Microsoft Graph distingue « créer un brouillon » et « envoyer » :
@@ -95,6 +116,23 @@ def _assert_no_send(path: str, method: str) -> None:
 
 # ── HTTP Graph ────────────────────────────────────────────────────────────────
 
+def _raise_graph_error(resp) -> None:
+    """Transforme une réponse Graph >= 400 en RuntimeError explicite."""
+    try:
+        err = resp.json()
+        msg = err.get("error", {}).get("message", err.get("error", "Unknown"))
+        code = err.get("error", {}).get("code", "")
+    except Exception:
+        msg = resp.text[:200]
+        code = ""
+    if resp.status_code == 401:
+        raise RuntimeError(
+            "Graph API 401 — token invalidé. "
+            "Relancez l'authentification : python scripts/outlook_auth.py"
+        )
+    raise RuntimeError(f"Graph API {resp.status_code} ({code}): {msg}")
+
+
 def _graph_request(method: str, path: str, params: dict | None = None,
                    payload: dict | None = None, token: str | None = None,
                    retry: bool = True):
@@ -118,19 +156,7 @@ def _graph_request(method: str, path: str, params: dict | None = None,
         return _graph_request(method, path, params=params, payload=payload, retry=False)
 
     if resp.status_code >= 400:
-        try:
-            err = resp.json()
-            msg = err.get("error", {}).get("message", err.get("error", "Unknown"))
-            code = err.get("error", {}).get("code", "")
-        except Exception:
-            msg = resp.text[:200]
-            code = ""
-        if resp.status_code == 401:
-            raise RuntimeError(
-                "Graph API 401 — token invalidé. "
-                "Relancez l'authentification : python scripts/outlook_auth.py"
-            )
-        raise RuntimeError(f"Graph API {resp.status_code} ({code}): {msg}")
+        _raise_graph_error(resp)
 
     if resp.status_code == 204 or not resp.content:
         return {}
@@ -142,11 +168,52 @@ def _graph(path: str, params: dict | None = None, token: str | None = None, retr
     return _graph_request("GET", path, params=params, token=token, retry=retry)
 
 
+def _graph_raw(path: str, token: str | None = None, retry: bool = True) -> bytes:
+    """GET Graph en octets bruts (endpoint /attachments/{id}/$value).
+
+    Même chemin d'authentification et même garde-fou anti-envoi que
+    _graph_request : aucun nouveau client HTTP, aucun nouveau mode d'auth.
+    """
+    _assert_no_send(path, "GET")
+    token = token or ot.ensure_valid_token()
+    url = f"{GRAPH_BASE}{path}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/octet-stream"}
+
+    resp = requests.request("GET", url, headers=headers, timeout=TIMEOUT)
+
+    if resp.status_code == 401 and retry:
+        try:
+            ot.refresh_token()
+        except Exception:
+            pass
+        return _graph_raw(path, retry=False)
+
+    if resp.status_code >= 400:
+        _raise_graph_error(resp)
+
+    return resp.content
+
+
 # ── Formatters (sortie compacte, lisible à l'oral) ───────────────────────────
 
 def _sender(msg: dict) -> str:
     return msg.get("from", {}).get("emailAddress", {}).get("name") or \
            msg.get("from", {}).get("emailAddress", {}).get("address") or "?"
+
+
+def _addresses(msg: dict, key: str) -> list[str]:
+    """Adresses d'une collection de destinataires Graph (toRecipients / ccRecipients)."""
+    out: list[str] = []
+    for r in msg.get(key) or []:
+        addr = (r.get("emailAddress") or {}).get("address")
+        if addr:
+            out.append(addr)
+    return out
+
+
+def _from_address(msg: dict) -> str:
+    """Adresse e-mail de l'expéditeur ("" si absente)."""
+    return ((msg.get("from") or {}).get("emailAddress") or {}).get("address") or ""
 
 
 def _fmt_message_line(m: dict) -> str:
@@ -155,10 +222,32 @@ def _fmt_message_line(m: dict) -> str:
         "📎" if m.get("hasAttachments") else "",
     ])
     when = (m.get("receivedDateTime") or "")[:16].replace("T", " ")
-    return (
-        f"{flags} {when} | {_sender(m)} | {m.get('subject') or '(sans objet)'}\n"
-        f"   id={m.get('id')}"
-    )
+    to = ", ".join(_addresses(m, "toRecipients"))
+    cc = ", ".join(_addresses(m, "ccRecipients"))
+    recips = []
+    if to:
+        recips.append(f"À : {to}")
+    if cc:
+        recips.append(f"CC : {cc}")
+    lines = [f"{flags} {when} | {_sender(m)} | {m.get('subject') or '(sans objet)'}"]
+    if recips:
+        lines.append(f"   {' | '.join(recips)}")
+    lines.append(f"   id={m.get('id')}")
+    return "\n".join(lines)
+
+
+def _message_row(m: dict) -> dict:
+    """Ligne JSON normalisée d'un message (destinataires en listes d'adresses)."""
+    return {
+        "id": m.get("id"),
+        "subject": m.get("subject"),
+        "from": _from_address(m),
+        "to": _addresses(m, "toRecipients"),
+        "cc": _addresses(m, "ccRecipients"),
+        "receivedDateTime": m.get("receivedDateTime"),
+        "isRead": bool(m.get("isRead")),
+        "hasAttachments": bool(m.get("hasAttachments")),
+    }
 
 
 def _html_to_md(raw_html: str) -> str:
@@ -166,6 +255,80 @@ def _html_to_md(raw_html: str) -> str:
     h2t.body_width = 0
     h2t.ignore_links = False
     return h2t.handle(raw_html).strip()
+
+
+def _norm_option(value: str, allowed: tuple[str, ...], label: str) -> str:
+    """Valide un paramètre d'énumération ('text'/'json', 'markdown'/'html')."""
+    v = (value or "").strip().lower()
+    if v not in allowed:
+        raise RuntimeError(
+            f"{label} doit valoir l'un de : {', '.join(allowed)} (reçu « {value} »)."
+        )
+    return v
+
+
+# ── Sécurité pièces jointes ──────────────────────────────────────────────────
+# Un nom de pièce jointe vient de l'extérieur : il ne doit JAMAIS pouvoir
+# écrire hors du dossier de destination (pas de « ../ », pas de chemin absolu,
+# pas de caractère NUL, pas de fichier caché).
+
+_UNSAFE_NAME_CHARS = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
+
+
+def _sanitize_filename(name: str) -> str:
+    """Neutralise un nom de fichier : plus aucune traversée de répertoire."""
+    raw = (name or "").strip()
+    # On ne garde que le dernier segment (les séparateurs Windows et Unix).
+    raw = raw.replace("\\", "/").split("/")[-1]
+    # Caractères de contrôle (NUL inclus) et caractères interdits sous Windows.
+    raw = _UNSAFE_NAME_CHARS.sub("_", raw)
+    # Plus aucune séquence « .. ».
+    raw = raw.replace("..", "")
+    # Pas de fichier caché (point initial), pas de point final.
+    while raw.startswith("."):
+        raw = raw[1:].lstrip()
+    raw = raw.strip().rstrip(".").strip()
+    return raw or "attachment"
+
+
+def _is_within(dest: Path, target: Path) -> bool:
+    """Vrai si target reste dans le dossier dest."""
+    try:
+        return os.path.commonpath([str(dest), str(target)]) == str(dest)
+    except ValueError:
+        return False
+
+
+def _safe_graph_id(value: str, label: str) -> str:
+    """Empêche un id malformé de détourner le chemin de l'API Graph.
+
+    Les ids Outlook sont recopiés verbatim : ils ne contiennent ni « .. », ni
+    espace, ni caractère NUL.
+    """
+    v = (value or "").strip()
+    if not v or ".." in v or "\x00" in v or any(c.isspace() for c in v):
+        raise RuntimeError(
+            f"{label} invalide : recopier l'identifiant verbatim depuis la sortie "
+            "d'un appel précédent (list_messages / list_attachments)."
+        )
+    return v
+
+
+def _write_unique(dest: Path, name: str, data: bytes) -> Path:
+    """Écrit data dans dest/name sans jamais écraser un fichier existant."""
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for i in range(1000):
+        candidate = dest / (name if i == 0 else f"{stem} ({i}){suffix}")
+        try:
+            # « xb » = création exclusive : échoue si le fichier existe déjà.
+            with open(candidate, "xb") as fh:
+                fh.write(data)
+            return candidate
+        except FileExistsError:
+            continue
+    raise RuntimeError(
+        "Impossible de trouver un nom de fichier unique dans le dossier de destination."
+    )
 
 
 # ── Serveur MCP ───────────────────────────────────────────────────────────────
@@ -177,15 +340,21 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
 
 server = MCPServer(
     name="outlook-mcp",
-    version="1.0",
+    version="1.1",
     instructions=(
         "Outlook / Microsoft Graph — LECTURE SEULE (Mail.Read, Calendars.Read, Contacts.Read). "
         "Workflow : list_folders ou list_messages pour repérer un message, get_message pour le "
         "corps complet, search_messages pour une recherche plein texte, list_events pour le "
-        "calendrier, list_attachments pour les pièces jointes. "
+        "calendrier, list_attachments pour les pièces jointes, download_attachment pour "
+        "écrire une pièce jointe sur le disque. "
+        "list_messages et get_message acceptent output_format='json' (pour un traitement "
+        "automatisé) et get_message accepte body_format='html' (corps HTML brut, non "
+        "converti). "
         "Les identifiants de message et de dossier se recopient VERBATIM depuis la sortie d'un "
         "appel précédent ; ne jamais les construire. "
-        "Aucun outil n'écrit : l'envoi, la suppression et le marquage lu sont hors périmètre."
+        "Aucun outil ne modifie la boîte mail : l'envoi, la suppression et le marquage lu "
+        "sont hors périmètre. download_attachment écrit UNIQUEMENT un fichier local "
+        "(pièce jointe) et ne touche pas à Outlook."
     ),
 )
 
@@ -210,21 +379,27 @@ def list_folders() -> str:
         "Derniers messages d'un dossier Outlook. "
         "folder: nom de dossier (Inbox par défaut) ou id de dossier recopié verbatim. "
         "top: nombre de messages (défaut 10, max 50). "
-        "Retourne date, expéditeur, objet et id de message."
+        "output_format: 'text' (défaut) ou 'json' — en JSON, chaque message expose "
+        "id, subject, from, to, cc, receivedDateTime, isRead, hasAttachments "
+        "(from = adresse de l'expéditeur, to/cc = listes d'adresses). "
+        "Retourne date, expéditeur, destinataires (À / CC), objet et id de message."
     ),
     annotations=READ_ONLY,
 )
-def list_messages(folder: str = "Inbox", top: int = 10) -> str:
+def list_messages(folder: str = "Inbox", top: int = 10, output_format: str = "text") -> str:
+    fmt = _norm_option(output_format, ("text", "json"), "output_format")
     top = max(1, min(int(top or 10), 50))
     data = _graph(
         f"/me/mailFolders/{folder}/messages",
         params={
             "$top": top,
             "$orderby": "receivedDateTime desc",
-            "$select": "id,subject,from,receivedDateTime,isRead,hasAttachments",
+            "$select": MESSAGE_SELECT,
         },
     )
     msgs = data.get("value", [])
+    if fmt == "json":
+        return json.dumps([_message_row(m) for m in msgs], ensure_ascii=False, indent=2)
     if not msgs:
         return f"(aucun message dans « {folder} »)"
     return "\n".join(_fmt_message_line(m) for m in msgs)
@@ -233,35 +408,65 @@ def list_messages(folder: str = "Inbox", top: int = 10) -> str:
 @server.tool(
     name="get_message",
     description=(
-        "Détail complet d'un message Outlook : expéditeur, destinataires, date, corps "
-        "(converti en Markdown) et pièces jointes. "
-        "message_id: id recopié verbatim depuis list_messages ou search_messages."
+        "Détail complet d'un message Outlook : expéditeur, destinataires (À / CC), date, "
+        "corps et pièces jointes. "
+        "message_id: id recopié verbatim depuis list_messages ou search_messages. "
+        "body_format: 'markdown' (défaut, corps converti) ou 'html' (corps HTML brut, "
+        "exactement tel que Graph le renvoie). "
+        "output_format: 'text' (défaut) ou 'json' — en JSON : id, subject, from, to, cc, "
+        "receivedDateTime, body, bodyContentType, hasAttachments, webLink "
+        "(bodyContentType = type réel du corps renvoyé : html, markdown ou text)."
     ),
     annotations=READ_ONLY,
 )
-def get_message(message_id: str) -> str:
+def get_message(message_id: str, body_format: str = "markdown",
+                output_format: str = "text") -> str:
+    bfmt = _norm_option(body_format, ("markdown", "html"), "body_format")
+    ofmt = _norm_option(output_format, ("text", "json"), "output_format")
     m = _graph(
         f"/me/messages/{message_id}",
-        params={
-            "$select": "id,subject,from,toRecipients,receivedDateTime,isRead,body,hasAttachments,webLink"
-        },
+        params={"$select": MESSAGE_DETAIL_SELECT},
     )
-    to = ", ".join(
-        r.get("emailAddress", {}).get("address", "?") for r in m.get("toRecipients", [])
-    )
+    to = ", ".join(_addresses(m, "toRecipients"))
+    cc = ", ".join(_addresses(m, "ccRecipients"))
+    body = m.get("body") or {}
+    raw = body.get("content") or ""
+    content_type = (body.get("contentType") or "").lower()
+    if bfmt == "html":
+        # Corps brut : ni conversion, ni nettoyage, ni troncature.
+        rendered = raw
+        rendered_type = "html" if "html" in content_type else (content_type or "text")
+    elif "html" in content_type:
+        rendered = _html_to_md(raw) or raw
+        rendered_type = "markdown"
+    else:
+        rendered = raw
+        rendered_type = "text"
+
+    if ofmt == "json":
+        return json.dumps({
+            "id": m.get("id"),
+            "subject": m.get("subject"),
+            "from": _from_address(m),
+            "to": _addresses(m, "toRecipients"),
+            "cc": _addresses(m, "ccRecipients"),
+            "receivedDateTime": m.get("receivedDateTime"),
+            "body": rendered,
+            "bodyContentType": rendered_type,
+            "hasAttachments": bool(m.get("hasAttachments")),
+            "webLink": m.get("webLink"),
+        }, ensure_ascii=False, indent=2)
+
     head = [
-        f"De    : {m.get('from', {}).get('emailAddress', {}).get('address', '?')}",
+        f"De    : {_from_address(m) or '?'}",
         f"À     : {to}",
+        f"CC    : {cc}" if cc else "",
         f"Date  : {m.get('receivedDateTime', '?')}",
         f"Lu    : {'oui' if m.get('isRead') else 'non'}",
         f"Objet : {m.get('subject') or '(sans objet)'}",
         f"id    : {m.get('id')}",
     ]
-    body = m.get("body", {})
-    raw = body.get("content") or "(vide)"
-    if "html" in (body.get("contentType") or "").lower():
-        raw = _html_to_md(raw) or raw
-    return "\n".join(head) + "\n\n--- Corps ---\n" + raw
+    return "\n".join(h for h in head if h) + "\n\n--- Corps ---\n" + (rendered or "(vide)")
 
 
 @server.tool(
@@ -279,7 +484,7 @@ def search_messages(query: str, top: int = 10) -> str:
         params={
             "$top": top,
             "$search": f'"{query}"',
-            "$select": "id,subject,from,receivedDateTime,isRead,hasAttachments",
+            "$select": MESSAGE_SELECT,
         },
     )
     msgs = data.get("value", [])
@@ -372,6 +577,90 @@ def list_attachments(message_id: str) -> str:
         f"  id={a.get('id')}"
         for a in items
     )
+
+
+@server.tool(
+    name="download_attachment",
+    description=(
+        "Télécharge une pièce jointe d'un message Outlook et l'écrit sur le disque. "
+        "message_id / attachment_id: ids recopiés verbatim depuis list_messages puis "
+        "list_attachments. "
+        "dest_dir: dossier de destination (défaut : un dossier dédié sous le répertoire "
+        "temporaire du système). "
+        "Écrit un seul fichier, n'écrase jamais un fichier existant (nom rendu unique), "
+        "refuse les pièces jointes de plus de 30 Mo et les pièces jointes de type "
+        "'item' (message inclus). "
+        "Retourne du JSON : path (chemin absolu du fichier), name, size, contentType."
+    ),
+    annotations=READ_ONLY,
+)
+def download_attachment(message_id: str, attachment_id: str,
+                        dest_dir: str | None = None) -> str:
+    """Lecture seule côté Graph : seule la copie locale du fichier est écrite."""
+    message_id = _safe_graph_id(message_id, "message_id")
+    attachment_id = _safe_graph_id(attachment_id, "attachment_id")
+    att_path = f"/me/messages/{message_id}/attachments/{attachment_id}"
+    meta = _graph(att_path, params={
+        "$select": "id,name,size,contentType,contentBytes,attachmentType",
+    })
+
+    att_type = (meta.get("attachmentType") or "file").lower()
+    if att_type != "file":
+        raise RuntimeError(
+            f"Pièce jointe de type « {att_type} » : download_attachment ne traite que les "
+            "fichiers (PDF, images…). Utilisez get_message pour lire le message."
+        )
+
+    name = meta.get("name") or "attachment"
+    declared = meta.get("size")
+    if isinstance(declared, int) and declared > MAX_ATTACHMENT_BYTES:
+        raise RuntimeError(
+            f"Téléchargement refusé : la pièce jointe « {name} » pèse {declared} octets, "
+            f"au-delà de la limite de {MAX_ATTACHMENT_BYTES} octets (30 Mo)."
+        )
+
+    encoded = meta.get("contentBytes")
+    if encoded:
+        try:
+            raw = base64.b64decode(encoded)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pièce jointe « {name} » illisible (base64 invalide) : {exc}"
+            )
+    else:
+        # Repli : endpoint Graph /attachments/{id}/$value (octets bruts).
+        raw = _graph_raw(f"{att_path}/$value")
+
+    if len(raw) > MAX_ATTACHMENT_BYTES:
+        raise RuntimeError(
+            f"Téléchargement refusé : la pièce jointe « {name} » pèse {len(raw)} octets, "
+            f"au-delà de la limite de {MAX_ATTACHMENT_BYTES} octets (30 Mo)."
+        )
+
+    if dest_dir:
+        dest = Path(dest_dir).expanduser()
+    else:
+        dest = Path(tempfile.gettempdir()) / ATTACHMENT_TMP_DIRNAME
+    dest = dest.resolve()
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError(f"Dossier de destination inutilisable ({dest}) : {exc}")
+
+    safe_name = _sanitize_filename(name)
+    target = dest / safe_name
+    if not _is_within(dest, target):
+        raise RuntimeError(
+            "Chemin de pièce jointe hors du dossier de destination : écriture annulée."
+        )
+    written = _write_unique(dest, safe_name, raw)
+
+    return json.dumps({
+        "path": str(written),
+        "name": name,
+        "size": len(raw),
+        "contentType": meta.get("contentType") or "",
+    }, ensure_ascii=False, indent=2)
 
 
 @server.tool(

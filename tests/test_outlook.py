@@ -1,5 +1,6 @@
 """Tests unitaires pour outlook_entra — skill Microsoft Outlook via OAuth Entra."""
 
+import base64
 import json
 import os
 import sys
@@ -194,3 +195,280 @@ def test_fmt_contact():
     out = fmt_contact(c)
     assert "Jean" in out
     assert "jean@example.com" in out
+
+
+# ── Tests outlook_mcp (serveur MCP — Graph entièrement mocké, aucun réseau) ─────
+
+RAW_HTML = (
+    "<html>\n"
+    "  <body>\n"
+    "    <p>Bonjour &amp; bienvenue</p>\n"
+    "  </body>\n"
+    "</html>"
+)
+
+SAMPLE_MESSAGE = {
+    "id": "msg-1",
+    "subject": "Réservation",
+    "from": {"emailAddress": {"name": "Alice", "address": "alice@exemple.com"}},
+    "toRecipients": [{"emailAddress": {"name": "Bob", "address": "bob@cible.com"}}],
+    "ccRecipients": [{"emailAddress": {"name": "Carol", "address": "carol@cible.com"}}],
+    "receivedDateTime": "2026-04-27T10:00:00Z",
+    "isRead": True,
+    "hasAttachments": True,
+    "body": {"contentType": "html", "content": RAW_HTML},
+    "webLink": "https://outlook.office365.com/mail/inbox/msg-1",
+}
+
+
+@pytest.fixture
+def om():
+    """Module outlook_mcp (import seul : aucun appel réseau, aucun token touché)."""
+    pytest.importorskip("mcp", reason="paquet 'mcp' requis pour tester le serveur MCP")
+    import outlook_mcp
+    return outlook_mcp
+
+
+def _mock_graph(om, monkeypatch, payload, calls=None):
+    """Remplace _graph par un faux GET qui enregistre les appels."""
+    def _fake_graph(path, params=None, token=None, retry=True):
+        if calls is not None:
+            calls.append((path, params or {}))
+        return payload
+    monkeypatch.setattr(om, "_graph", _fake_graph)
+
+
+def _attachment_meta(name="booking.pdf", content=b"%PDF-1.4 fake", attachment_type="file"):
+    return {
+        "id": "att-1",
+        "name": name,
+        "size": len(content),
+        "contentType": "application/pdf",
+        "contentBytes": base64.b64encode(content).decode(),
+        "attachmentType": attachment_type,
+    }
+
+
+# (a) Destinataires visibles dans list_messages
+
+def test_list_messages_text_exposes_recipients(om, monkeypatch):
+    calls = []
+    _mock_graph(om, monkeypatch, {"value": [SAMPLE_MESSAGE]}, calls)
+
+    out = om.list_messages(folder="SentItems", top=5)
+
+    assert "bob@cible.com" in out
+    assert "carol@cible.com" in out
+    assert "msg-1" in out
+    path, params = calls[0]
+    assert path == "/me/mailFolders/SentItems/messages"
+    assert "toRecipients" in params["$select"]
+    assert "ccRecipients" in params["$select"]
+
+
+def test_list_messages_json_rows(om, monkeypatch):
+    _mock_graph(om, monkeypatch, {"value": [SAMPLE_MESSAGE]})
+
+    rows = json.loads(om.list_messages(folder="SentItems", output_format="json"))
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert set(row) == {"id", "subject", "from", "to", "cc", "receivedDateTime",
+                        "isRead", "hasAttachments"}
+    assert row["id"] == "msg-1"
+    assert row["from"] == "alice@exemple.com"
+    assert row["to"] == ["bob@cible.com"]
+    assert row["cc"] == ["carol@cible.com"]
+    assert row["hasAttachments"] is True
+
+
+def test_search_messages_select_includes_recipients(om, monkeypatch):
+    calls = []
+    _mock_graph(om, monkeypatch, {"value": [SAMPLE_MESSAGE]}, calls)
+
+    out = om.search_messages("réservation", top=3)
+
+    assert "bob@cible.com" in out
+    _, params = calls[0]
+    assert "toRecipients" in params["$select"]
+    assert "ccRecipients" in params["$select"]
+
+
+# (b) get_message : corps HTML brut + sorties JSON
+
+def test_get_message_html_body_is_raw(om, monkeypatch):
+    _mock_graph(om, monkeypatch, SAMPLE_MESSAGE)
+
+    out = om.get_message("msg-1", body_format="html")
+
+    assert RAW_HTML in out          # HTML brut, non converti
+    assert "Bonjour &amp; bienvenue" in out
+    assert "<p>" in out
+
+
+def test_get_message_html_body_in_json(om, monkeypatch):
+    _mock_graph(om, monkeypatch, SAMPLE_MESSAGE)
+
+    row = json.loads(om.get_message("msg-1", body_format="html", output_format="json"))
+
+    assert set(row) == {"id", "subject", "from", "to", "cc", "receivedDateTime",
+                        "body", "bodyContentType", "hasAttachments", "webLink"}
+    assert row["body"] == RAW_HTML
+    assert row["bodyContentType"] == "html"
+    assert row["to"] == ["bob@cible.com"]
+    assert row["cc"] == ["carol@cible.com"]
+    assert row["webLink"] == SAMPLE_MESSAGE["webLink"]
+
+
+def test_get_message_markdown_is_default(om, monkeypatch):
+    _mock_graph(om, monkeypatch, SAMPLE_MESSAGE)
+
+    out = om.get_message("msg-1")
+
+    assert "<p>" not in out
+    assert "Bonjour & bienvenue" in out
+
+
+def test_get_message_rejects_unknown_format(om, monkeypatch):
+    _mock_graph(om, monkeypatch, SAMPLE_MESSAGE)
+
+    with pytest.raises(RuntimeError, match="body_format"):
+        om.get_message("msg-1", body_format="txt")
+
+
+# (c) download_attachment
+
+def test_download_attachment_writes_file(om, monkeypatch, tmp_path):
+    content = b"%PDF-1.4 fake pdf bytes"
+    _mock_graph(om, monkeypatch, _attachment_meta(content=content))
+    monkeypatch.setattr(
+        om, "_graph_request",
+        lambda *a, **k: pytest.fail("download_attachment ne doit utiliser que des GET"),
+    )
+
+    res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
+
+    path = Path(res["path"])
+    assert path.is_file()
+    assert path.read_bytes() == content
+    assert path.parent == tmp_path.resolve()
+    assert res["name"] == "booking.pdf"
+    assert res["size"] == len(content)
+    assert res["contentType"] == "application/pdf"
+
+
+def test_download_attachment_uses_graph_get_path(om, monkeypatch, tmp_path):
+    calls = []
+    _mock_graph(om, monkeypatch, _attachment_meta(), calls)
+
+    om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+    path, params = calls[0]
+    assert path == "/me/messages/msg-1/attachments/att-1"
+    assert "contentBytes" in params["$select"]
+
+
+def test_download_attachment_sanitizes_name(om, monkeypatch, tmp_path):
+    _mock_graph(om, monkeypatch, _attachment_meta(name="../../etc/passwd"))
+
+    res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
+
+    path = Path(res["path"]).resolve()
+    assert path.parent == tmp_path.resolve()     # jamais hors du dossier demandé
+    assert ".." not in path.name
+    assert path.name == "passwd"
+    assert res["name"] == "../../etc/passwd"    # le nom d'origine est conservé dans le JSON
+
+
+def test_download_attachment_sanitizes_separators_and_nul(om, monkeypatch, tmp_path):
+    _mock_graph(om, monkeypatch, _attachment_meta(name="..\\..\\evil\x00.pdf"))
+
+    res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
+
+    path = Path(res["path"]).resolve()
+    assert path.parent == tmp_path.resolve()
+    assert "/" not in path.name and "\\" not in path.name
+    assert "\x00" not in path.name
+
+
+def test_download_attachment_never_overwrites(om, monkeypatch, tmp_path):
+    content = b"%PDF-1.4 fake pdf bytes"
+    existing = tmp_path / "booking.pdf"
+    existing.write_bytes(b"ORIGINAL")
+    _mock_graph(om, monkeypatch, _attachment_meta(content=content))
+
+    res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
+
+    assert existing.read_bytes() == b"ORIGINAL"       # le fichier existant est intact
+    new = Path(res["path"])
+    assert new != existing
+    assert new.name == "booking (1).pdf"
+    assert new.read_bytes() == content
+
+
+def test_download_attachment_refuses_oversized(om, monkeypatch, tmp_path):
+    meta = _attachment_meta(content=b"x")
+    meta["size"] = om.MAX_ATTACHMENT_BYTES + 1
+    _mock_graph(om, monkeypatch, meta)
+
+    with pytest.raises(RuntimeError, match="30 Mo"):
+        om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+
+def test_download_attachment_refuses_oversized_content(om, monkeypatch, tmp_path):
+    monkeypatch.setattr(om, "MAX_ATTACHMENT_BYTES", 8)
+    meta = _attachment_meta(content=b"0123456789")
+    meta.pop("size")                                  # taille Graph absente
+    _mock_graph(om, monkeypatch, meta)
+
+    with pytest.raises(RuntimeError, match="octets"):
+        om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+
+def test_download_attachment_rejects_item_attachment(om, monkeypatch, tmp_path):
+    meta = _attachment_meta(content=b"{}", attachment_type="item")
+    meta["contentBytes"] = None
+    _mock_graph(om, monkeypatch, meta)
+
+    with pytest.raises(RuntimeError, match="item"):
+        om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+
+def test_download_attachment_falls_back_to_raw_value(om, monkeypatch, tmp_path):
+    content = b"raw attachment bytes"
+    meta = _attachment_meta(content=content)
+    meta["contentBytes"] = None
+    _mock_graph(om, monkeypatch, meta)
+    seen = []
+
+    def _fake_raw(path, token=None, retry=True):
+        seen.append(path)
+        return content
+
+    monkeypatch.setattr(om, "_graph_raw", _fake_raw)
+
+    res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
+
+    assert seen == ["/me/messages/msg-1/attachments/att-1/$value"]
+    assert Path(res["path"]).read_bytes() == content
+
+
+def test_download_attachment_default_dir_under_temp(om, monkeypatch, tmp_path):
+    _mock_graph(om, monkeypatch, _attachment_meta())
+    monkeypatch.setattr(om.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    res = json.loads(om.download_attachment("msg-1", "att-1"))
+
+    assert Path(res["path"]).parent == (tmp_path / "outlook-mcp-attachments").resolve()
+
+
+def test_graph_raw_keeps_send_guard(om):
+    with pytest.raises(RuntimeError, match="envoi"):
+        om._graph_raw("/me/messages/msg-1/send")
+
+
+def test_download_attachment_rejects_traversal_ids(om, monkeypatch, tmp_path):
+    _mock_graph(om, monkeypatch, _attachment_meta())
+
+    with pytest.raises(RuntimeError, match="invalid"):
+        om.download_attachment("../../send", "att-1", dest_dir=str(tmp_path))

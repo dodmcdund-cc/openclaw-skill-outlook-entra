@@ -7,22 +7,37 @@ Microsoft Outlook / Office 365 via OAuth 2.0 (device code flow) et Microsoft Gra
 
 - **Lire** des emails, événements calendrier, contacts et pièces jointes
 - **Rechercher** dans les emails
+- **Filtrer** les destinataires (À / CC) d'un dossier, en texte ou en JSON
+- **Récupérer** le corps HTML brut d'un email, et **écrire** une pièce jointe sur le disque
 - Token OAuth chiffré (AES-GCM) avant stockage
 - Refresh automatique du token par cron
 
 ## Serveur MCP (chemin principal)
 
-Le skill expose un serveur MCP stdio, `outlook-mcp`, avec 13 outils :
+Le skill expose un serveur MCP stdio, `outlook-mcp`, avec 14 outils :
 
 **Lecture** — `list_folders` · `list_messages` · `get_message` ·
 `search_messages` · `list_events` · `list_contacts` · `list_attachments` ·
-`get_profile` · `list_drafts` · `get_draft`
+`download_attachment` · `get_profile` · `list_drafts` · `get_draft`
 
 **Brouillons** — `create_draft` · `update_draft` · `delete_draft`
 
 Les brouillons restent dans le dossier Drafts et attendent une action manuelle
 dans Outlook : **aucun endpoint d'envoi n'est exposé**, l'envoi est impossible
 via ce skill.
+
+### Options utiles
+
+| Outil | Option | Effet |
+|---|---|---|
+| `list_messages` | `output_format: "json"` | Lignes `id`, `subject`, `from`, `to`, `cc`, `receivedDateTime`, `isRead`, `hasAttachments` |
+| `get_message` | `output_format: "json"` | `id`, `subject`, `from`, `to`, `cc`, `receivedDateTime`, `body`, `bodyContentType`, `hasAttachments`, `webLink` |
+| `get_message` | `body_format: "html"` | Corps HTML brut (défaut : Markdown) |
+| `download_attachment` | `dest_dir` | Dossier de destination (défaut : dossier dédié sous le répertoire temporaire) |
+
+`list_messages` et `get_message` exposent les destinataires (À / CC) — de quoi
+filtrer un envoi par domaine. `download_attachment` écrit une seule pièce jointe
+sur le disque : nom assaini, jamais d'écrasement, refus au-delà de 30 Mo.
 
 **Pourquoi MCP plutôt que bash :** en session voice-call, `exec` est bloqué par
 la politique de confirmation vocale (`VOICE_CONFIRMATION_REQUIRED`) dès que la
@@ -41,7 +56,7 @@ Enregistrement (déjà fait dans `~/.openclaw/openclaw.json`) :
 }
 ```
 
-Après modification du serveur : `openclaw mcp reload && openclaw mcp probe outlook-mcp` (doit annoncer 13 outils).
+Après modification du serveur : `openclaw mcp reload && openclaw mcp probe outlook-mcp` (doit annoncer 14 outils).
 
 Le CLI `scripts/outlook_graph.py` reste disponible pour le débogage et les
 traitements par lot, mais **ne fonctionne pas en session voice-call**.

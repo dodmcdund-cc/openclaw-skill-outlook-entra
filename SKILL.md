@@ -3,10 +3,10 @@ name: outlook-entra
 description: |
   Microsoft Outlook via OAuth 2.0 (device code flow) et Microsoft Graph API.
   Lecture + brouillons (jamais d'envoi) — Mail.Read, Calendars.Read, Contacts.Read.
-  Utilise le serveur MCP `outlook-mcp` (13 outils) — compatible sessions voice-call.
+  Utilise le serveur MCP `outlook-mcp` (14 outils) — compatible sessions voice-call.
 metadata:
   author: custom
-  version: "3.1"
+  version: "3.2"
 ---
 
 # Outlook Entra — SKILL.md
@@ -22,12 +22,13 @@ fonctionne en session voice-call (voir « Compatibilité voice-call » plus bas)
 | Outil | Rôle |
 |---|---|
 | `outlook-mcp__list_folders` | Dossiers mail + nombre de messages |
-| `outlook-mcp__list_messages` | Derniers messages d'un dossier (`folder`, `top`) |
-| `outlook-mcp__get_message` | Détail d'un message, corps en Markdown |
+| `outlook-mcp__list_messages` | Derniers messages d'un dossier (`folder`, `top`, `output_format`) |
+| `outlook-mcp__get_message` | Détail d'un message (`body_format`, `output_format`) |
 | `outlook-mcp__search_messages` | Recherche plein texte (`query`, `top`) |
 | `outlook-mcp__list_events` | Calendrier (`top`) |
 | `outlook-mcp__list_contacts` | Contacts (`top`) |
 | `outlook-mcp__list_attachments` | Pièces jointes d'un message |
+| `outlook-mcp__download_attachment` | Écrit une pièce jointe sur le disque (`message_id`, `attachment_id`, `dest_dir`) |
 | `outlook-mcp__get_profile` | Profil utilisateur M365 |
 | `outlook-mcp__list_drafts` | Brouillons existants (`top`) |
 | `outlook-mcp__get_draft` | Contenu d'un brouillon |
@@ -46,6 +47,40 @@ puis `get_message`.
 Les appels se font via `tool_call` avec l'id de l'outil (ex.
 `{"id": "outlook-mcp__list_messages", "args": {"folder": "Inbox", "top": 10}}`),
 après un `tool_search` pour découvrir le catalogue.
+
+## Options de sortie — JSON et HTML brut
+
+Utile aux traitements automatisés (job cron, filtre sur un domaine…) :
+
+| Outil | Option | Effet |
+|---|---|---|
+| `list_messages` | `output_format: "json"` | Liste de lignes : `id`, `subject`, `from`, `to`, `cc`, `receivedDateTime`, `isRead`, `hasAttachments`. `to`/`cc` = listes d'adresses, `from` = adresse de l'expéditeur. |
+| `get_message` | `output_format: "json"` | Objet : `id`, `subject`, `from`, `to`, `cc`, `receivedDateTime`, `body`, `bodyContentType`, `hasAttachments`, `webLink`. |
+| `get_message` | `body_format: "html"` | Corps **HTML brut**, exactement tel que Graph le renvoie (ni Markdown, ni nettoyage, ni troncature). `body_format: "markdown"` = comportement par défaut. |
+
+`list_messages` renvoie désormais **les destinataires** (À et CC) : c'est ce qui
+permet de filtrer « ce mail est-il parti à un certain domaine ? ». Le format
+texte les affiche sur une ligne `À : … | CC : …` ; `search_messages` expose les
+mêmes destinataires.
+
+## Pièces jointes — `download_attachment`
+
+`download_attachment` écrit une pièce jointe **sur le disque** (le serveur ne
+modifie toujours rien dans Outlook) :
+
+```json
+{"id": "outlook-mcp__download_attachment",
+ "args": {"message_id": "<id-message>",
+          "attachment_id": "<id-pièce-jointe>",
+          "dest_dir": "/chemin/du/dossier"}}
+```
+
+- `dest_dir` optionnel : par défaut, un dossier dédié sous le répertoire
+  temporaire du système (`outlook-mcp-attachments`).
+- Retourne du JSON : `path` (chemin absolu), `name`, `size`, `contentType`.
+- Garde-fous : nom de fichier assaini (aucune traversée de répertoire),
+  jamais d'écrasement (nom rendu unique), refus au-delà de 30 Mo, refus des
+  pièces jointes de type `item`, contenu jamais journalisé.
 
 ## Brouillons (drafts) — écrire sans envoyer
 
@@ -109,6 +144,7 @@ Le classifieur s'appuie sur le **nom** de l'outil :
 |---|---|---|
 | `outlook-mcp__list_drafts`, `..._get_draft` | lecture seule | passe |
 | `outlook-mcp__create_draft`, `..._update_draft`, `..._delete_draft` | lecture seule | passe |
+| `outlook-mcp__download_attachment` | lecture seule | passe |
 | `outlook-mcp__send_draft` (**n'existe pas**) | mutation | serait bloqué |
 | `outlook-mcp__*_actions` avec action mutante | mutation | serait bloqué |
 
@@ -146,7 +182,7 @@ Le serveur MCP est déjà enregistré dans `~/.openclaw/openclaw.json` :
 ```
 
 Après toute modification du serveur : `openclaw mcp reload` puis
-`openclaw mcp probe outlook-mcp` (doit annoncer 8 outils).
+`openclaw mcp probe outlook-mcp` (doit annoncer 14 outils).
 
 Dépendances Python (venv du skill) : `mcp`, `requests`, `html2text`, `cryptography`.
 
@@ -282,7 +318,7 @@ outlook-entra/
 ├── scripts/
 │   ├── outlook_auth.py      # OAuth device code flow + status/revoke
 │   ├── outlook_graph.py     # Appels Graph API (lecture seule) — CLI
-│   ├── outlook_mcp.py       # Serveur MCP stdio (8 outils, lecture seule) — chemin principal
+│   ├── outlook_mcp.py       # Serveur MCP stdio (14 outils, lecture seule) — chemin principal
 │   ├── outlook_refresh.py   # Refresh token automatisé (pour cron)
 │   └── outlook_token.py     # Module partagé (lecture/refresh tokens)
 └── tests/
