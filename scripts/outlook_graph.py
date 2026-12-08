@@ -14,7 +14,6 @@ Usage :
 """
 
 import argparse
-import base64
 import json
 import os
 import sys
@@ -156,17 +155,17 @@ def cmd_attachments(args):
         print(f"     ID: {a.get('id','?')}")
 
 def cmd_download(args):
+    # `contentBytes` / `attachmentType` appartiennent à la classe dérivée
+    # fileAttachment : un $select qui les contient est refusé en 400 par Graph
+    # (« Could not find a property named … on type 'microsoft.graph.attachment' »).
     data = graph_get(f"/me/messages/{args.message_id}/attachments/{args.attach_id}",
-                     params={"$select": "id,name,size,contentType,contentBytes"})
+                     params={"$select": "id,name,size,contentType,isInline"})
     name = data.get("name", "attachment")
-    content_bytes = data.get("contentBytes")
     out_path = Path(args.output) if args.output else Path(name)
 
-    if content_bytes:
-        raw = base64.b64decode(content_bytes)
-    else:
-        resp = graph_get_raw(f"/me/messages/{args.message_id}/attachments/{args.attach_id}/$value")
-        raw = resp.content
+    # Contenu : endpoint /$value (octets bruts).
+    resp = graph_get_raw(f"/me/messages/{args.message_id}/attachments/{args.attach_id}/$value")
+    raw = resp.content
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(raw)

@@ -6,7 +6,7 @@ description: |
   Utilise le serveur MCP `outlook-mcp` (14 outils) — compatible sessions voice-call.
 metadata:
   author: custom
-  version: "3.2"
+  version: "3.3"
 ---
 
 # Outlook Entra — SKILL.md
@@ -80,7 +80,14 @@ modifie toujours rien dans Outlook) :
 - Retourne du JSON : `path` (chemin absolu), `name`, `size`, `contentType`.
 - Garde-fous : nom de fichier assaini (aucune traversée de répertoire),
   jamais d'écrasement (nom rendu unique), refus au-delà de 30 Mo, refus des
-  pièces jointes de type `item`, contenu jamais journalisé.
+  pièces jointes de type `item` et `reference` (détectées via `@odata.type`),
+  contenu jamais journalisé.
+- Le contenu est lu via l'endpoint `…/attachments/{id}/$value` (octets bruts).
+  Ne pas remettre `contentBytes` ni `attachmentType` dans un `$select` : ces
+  propriétés appartiennent à la classe dérivée `fileAttachment` et Graph refuse
+  la requête en **400** (`Could not find a property named … on type
+  'microsoft.graph.attachment'`). Le `$select` ne porte que sur les propriétés
+  de la classe de base : `id,name,size,contentType,isInline`.
 
 ## Brouillons (drafts) — écrire sans envoyer
 

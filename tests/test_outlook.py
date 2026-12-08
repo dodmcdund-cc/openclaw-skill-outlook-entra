@@ -238,15 +238,30 @@ def _mock_graph(om, monkeypatch, payload, calls=None):
     monkeypatch.setattr(om, "_graph", _fake_graph)
 
 
-def _attachment_meta(name="booking.pdf", content=b"%PDF-1.4 fake", attachment_type="file"):
+def _attachment_meta(name="booking.pdf", content=b"%PDF-1.4 fake", odata_type=None):
+    """Métadonnées d'une pièce jointe telles que Graph les renvoie.
+
+    Un $select sur /attachments/{id} ne peut contenir que des propriétés de la
+    classe de base microsoft.graph.attachment : ni contentBytes ni
+    attachmentType. Le type réel est porté par @odata.type.
+    """
     return {
         "id": "att-1",
         "name": name,
         "size": len(content),
         "contentType": "application/pdf",
-        "contentBytes": base64.b64encode(content).decode(),
-        "attachmentType": attachment_type,
+        "isInline": False,
+        "@odata.type": odata_type or "#microsoft.graph.fileAttachment",
     }
+
+
+def _mock_raw(om, monkeypatch, content, calls=None):
+    """Remplace _graph_raw par un faux GET binaire qui enregistre les appels."""
+    def _fake_raw(path, token=None, retry=True):
+        if calls is not None:
+            calls.append(path)
+        return content
+    monkeypatch.setattr(om, "_graph_raw", _fake_raw)
 
 
 # (a) Destinataires visibles dans list_messages
@@ -341,6 +356,7 @@ def test_get_message_rejects_unknown_format(om, monkeypatch):
 def test_download_attachment_writes_file(om, monkeypatch, tmp_path):
     content = b"%PDF-1.4 fake pdf bytes"
     _mock_graph(om, monkeypatch, _attachment_meta(content=content))
+    _mock_raw(om, monkeypatch, content)
     monkeypatch.setattr(
         om, "_graph_request",
         lambda *a, **k: pytest.fail("download_attachment ne doit utiliser que des GET"),
@@ -358,18 +374,40 @@ def test_download_attachment_writes_file(om, monkeypatch, tmp_path):
 
 
 def test_download_attachment_uses_graph_get_path(om, monkeypatch, tmp_path):
-    calls = []
+    calls, raw_calls = [], []
     _mock_graph(om, monkeypatch, _attachment_meta(), calls)
+    _mock_raw(om, monkeypatch, b"%PDF-1.4 fake", raw_calls)
 
     om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
 
     path, params = calls[0]
     assert path == "/me/messages/msg-1/attachments/att-1"
-    assert "contentBytes" in params["$select"]
+    assert raw_calls == ["/me/messages/msg-1/attachments/att-1/$value"]
+
+
+def test_download_attachment_select_is_base_class_only(om, monkeypatch, tmp_path):
+    """Régression : un $select avec contentBytes / attachmentType est refusé en 400.
+
+    Graph expose /attachments/{id} comme microsoft.graph.attachment ; seules les
+    propriétés de la classe de base y sont sélectionnables. Le test échoue si
+    l'une de ces deux propriétés dérivées réapparaît dans le $select.
+    """
+    calls = []
+    _mock_graph(om, monkeypatch, _attachment_meta(), calls)
+    _mock_raw(om, monkeypatch, b"%PDF-1.4 fake")
+
+    om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+    _, params = calls[0]
+    selected = {p.strip() for p in params["$select"].split(",")}
+    assert "contentBytes" not in selected
+    assert "attachmentType" not in selected
+    assert selected <= {"id", "name", "size", "contentType", "isInline"}
 
 
 def test_download_attachment_sanitizes_name(om, monkeypatch, tmp_path):
     _mock_graph(om, monkeypatch, _attachment_meta(name="../../etc/passwd"))
+    _mock_raw(om, monkeypatch, b"x")
 
     res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
 
@@ -382,6 +420,7 @@ def test_download_attachment_sanitizes_name(om, monkeypatch, tmp_path):
 
 def test_download_attachment_sanitizes_separators_and_nul(om, monkeypatch, tmp_path):
     _mock_graph(om, monkeypatch, _attachment_meta(name="..\\..\\evil\x00.pdf"))
+    _mock_raw(om, monkeypatch, b"x")
 
     res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
 
@@ -396,6 +435,7 @@ def test_download_attachment_never_overwrites(om, monkeypatch, tmp_path):
     existing = tmp_path / "booking.pdf"
     existing.write_bytes(b"ORIGINAL")
     _mock_graph(om, monkeypatch, _attachment_meta(content=content))
+    _mock_raw(om, monkeypatch, content)
 
     res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
 
@@ -410,6 +450,7 @@ def test_download_attachment_refuses_oversized(om, monkeypatch, tmp_path):
     meta = _attachment_meta(content=b"x")
     meta["size"] = om.MAX_ATTACHMENT_BYTES + 1
     _mock_graph(om, monkeypatch, meta)
+    _mock_raw(om, monkeypatch, b"x")
 
     with pytest.raises(RuntimeError, match="30 Mo"):
         om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
@@ -420,41 +461,57 @@ def test_download_attachment_refuses_oversized_content(om, monkeypatch, tmp_path
     meta = _attachment_meta(content=b"0123456789")
     meta.pop("size")                                  # taille Graph absente
     _mock_graph(om, monkeypatch, meta)
+    _mock_raw(om, monkeypatch, b"0123456789")
 
     with pytest.raises(RuntimeError, match="octets"):
         om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
 
 
 def test_download_attachment_rejects_item_attachment(om, monkeypatch, tmp_path):
-    meta = _attachment_meta(content=b"{}", attachment_type="item")
-    meta["contentBytes"] = None
+    meta = _attachment_meta(
+        content=b"{}", odata_type="#microsoft.graph.itemAttachment")
     _mock_graph(om, monkeypatch, meta)
+    monkeypatch.setattr(
+        om, "_graph_raw",
+        lambda *a, **k: pytest.fail(
+            "aucun téléchargement ne doit être tenté sur un message inclus"))
 
     with pytest.raises(RuntimeError, match="item"):
         om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
 
 
-def test_download_attachment_falls_back_to_raw_value(om, monkeypatch, tmp_path):
+def test_download_attachment_rejects_reference_attachment(om, monkeypatch, tmp_path):
+    meta = _attachment_meta(
+        content=b"", odata_type="#microsoft.graph.referenceAttachment")
+    _mock_graph(om, monkeypatch, meta)
+    monkeypatch.setattr(
+        om, "_graph_raw",
+        lambda *a, **k: pytest.fail(
+            "aucun téléchargement ne doit être tenté sur une pièce jointe de type lien"))
+
+    with pytest.raises(RuntimeError, match="reference"):
+        om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path))
+
+
+def test_download_attachment_reads_content_from_value_endpoint(om, monkeypatch, tmp_path):
+    """Le contenu vient de /$value : contentBytes n'est plus jamais lu."""
     content = b"raw attachment bytes"
     meta = _attachment_meta(content=content)
-    meta["contentBytes"] = None
+    meta["contentBytes"] = base64.b64encode(b"CONTENU OBSOLETE").decode()
     _mock_graph(om, monkeypatch, meta)
     seen = []
-
-    def _fake_raw(path, token=None, retry=True):
-        seen.append(path)
-        return content
-
-    monkeypatch.setattr(om, "_graph_raw", _fake_raw)
+    _mock_raw(om, monkeypatch, content, seen)
 
     res = json.loads(om.download_attachment("msg-1", "att-1", dest_dir=str(tmp_path)))
 
     assert seen == ["/me/messages/msg-1/attachments/att-1/$value"]
     assert Path(res["path"]).read_bytes() == content
+    assert res["size"] == len(content)
 
 
 def test_download_attachment_default_dir_under_temp(om, monkeypatch, tmp_path):
     _mock_graph(om, monkeypatch, _attachment_meta())
+    _mock_raw(om, monkeypatch, b"%PDF-1.4 fake")
     monkeypatch.setattr(om.tempfile, "gettempdir", lambda: str(tmp_path))
 
     res = json.loads(om.download_attachment("msg-1", "att-1"))
@@ -469,6 +526,7 @@ def test_graph_raw_keeps_send_guard(om):
 
 def test_download_attachment_rejects_traversal_ids(om, monkeypatch, tmp_path):
     _mock_graph(om, monkeypatch, _attachment_meta())
+    _mock_raw(om, monkeypatch, b"x")
 
     with pytest.raises(RuntimeError, match="invalid"):
         om.download_attachment("../../send", "att-1", dest_dir=str(tmp_path))

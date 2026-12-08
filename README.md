@@ -37,7 +37,9 @@ via ce skill.
 
 `list_messages` et `get_message` exposent les destinataires (À / CC) — de quoi
 filtrer un envoi par domaine. `download_attachment` écrit une seule pièce jointe
-sur le disque : nom assaini, jamais d'écrasement, refus au-delà de 30 Mo.
+sur le disque : nom assaini, jamais d'écrasement, refus au-delà de 30 Mo. Le
+contenu est lu via `…/attachments/{id}/$value` ; les pièces jointes `item` et
+`reference` sont refusées.
 
 **Pourquoi MCP plutôt que bash :** en session voice-call, `exec` est bloqué par
 la politique de confirmation vocale (`VOICE_CONFIRMATION_REQUIRED`) dès que la

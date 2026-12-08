@@ -48,7 +48,6 @@ Usage (stdio) :
   .venv/bin/python scripts/outlook_mcp.py
 """
 
-import base64
 import json
 import os
 import re
@@ -82,6 +81,18 @@ MESSAGE_DETAIL_SELECT = ("id,subject,from,toRecipients,ccRecipients,receivedDate
 MAX_ATTACHMENT_BYTES = 30 * 1024 * 1024  # 30 Mo
 # Dossier dédié par défaut, sous le répertoire temporaire du système.
 ATTACHMENT_TMP_DIRNAME = "outlook-mcp-attachments"
+# Propriétés de la classe de base microsoft.graph.attachment, seules acceptées
+# dans un $select sur /attachments/{id}. `contentBytes` et `attachmentType`
+# appartiennent à la classe dérivée fileAttachment : Graph refuse le $select
+# (« Could not find a property named … on type 'microsoft.graph.attachment' »)
+# et l'outil échouait en 400 sur TOUTES les pièces jointes.
+ATTACHMENT_BASE_SELECT = "id,name,size,contentType,isInline"
+# Marqueur du type réel, renvoyé par Graph sous la forme
+# « #microsoft.graph.fileAttachment » / « #microsoft.graph.itemAttachment ».
+ODATA_TYPE_KEY = "@odata.type"
+# Types sans contenu binaire téléchargeable : un message inclus (item) ou un
+# lien vers un fichier externe (reference).
+UNSUPPORTED_ATTACHMENT_MARKERS = ("itemattachment", "referenceattachment")
 
 # ── Garde-fou : aucun envoi ──────────────────────────────────────────────────
 # L'API Microsoft Graph distingue « créer un brouillon » et « envoyer » :
@@ -314,6 +325,22 @@ def _safe_graph_id(value: str, label: str) -> str:
     return v
 
 
+def _attachment_kind(meta: dict) -> str:
+    """Type réel d'une pièce jointe d'après son @odata.type.
+
+    `attachmentType` n'est pas sélectionnable : on lit donc le discriminant
+    renvoyé par Graph (« #microsoft.graph.fileAttachment », « …itemAttachment »,
+    « …referenceAttachment »). Une pièce jointe sans @odata.type est traitée
+    comme un fichier (comportement historique), car c'est le seul type que
+    l'endpoint /$value sait servir.
+    """
+    odata_type = str(meta.get(ODATA_TYPE_KEY) or "").lower()
+    for marker in UNSUPPORTED_ATTACHMENT_MARKERS:
+        if marker in odata_type:
+            return marker
+    return "file"
+
+
 def _write_unique(dest: Path, name: str, data: bytes) -> Path:
     """Écrit data dans dest/name sans jamais écraser un fichier existant."""
     stem, suffix = Path(name).stem, Path(name).suffix
@@ -340,7 +367,7 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
 
 server = MCPServer(
     name="outlook-mcp",
-    version="1.1",
+    version="1.2",
     instructions=(
         "Outlook / Microsoft Graph — LECTURE SEULE (Mail.Read, Calendars.Read, Contacts.Read). "
         "Workflow : list_folders ou list_messages pour repérer un message, get_message pour le "
@@ -600,15 +627,16 @@ def download_attachment(message_id: str, attachment_id: str,
     message_id = _safe_graph_id(message_id, "message_id")
     attachment_id = _safe_graph_id(attachment_id, "attachment_id")
     att_path = f"/me/messages/{message_id}/attachments/{attachment_id}"
-    meta = _graph(att_path, params={
-        "$select": "id,name,size,contentType,contentBytes,attachmentType",
-    })
+    # 1) Métadonnées : uniquement des propriétés de la classe de base
+    #    (un $select contenant contentBytes / attachmentType est refusé en 400).
+    meta = _graph(att_path, params={"$select": ATTACHMENT_BASE_SELECT})
 
-    att_type = (meta.get("attachmentType") or "file").lower()
+    att_type = _attachment_kind(meta)
     if att_type != "file":
         raise RuntimeError(
             f"Pièce jointe de type « {att_type} » : download_attachment ne traite que les "
-            "fichiers (PDF, images…). Utilisez get_message pour lire le message."
+            "fichiers (PDF, images…). Utilisez get_message pour lire le message, ou "
+            "ouvrez la pièce jointe dans Outlook."
         )
 
     name = meta.get("name") or "attachment"
@@ -619,17 +647,10 @@ def download_attachment(message_id: str, attachment_id: str,
             f"au-delà de la limite de {MAX_ATTACHMENT_BYTES} octets (30 Mo)."
         )
 
-    encoded = meta.get("contentBytes")
-    if encoded:
-        try:
-            raw = base64.b64decode(encoded)
-        except Exception as exc:
-            raise RuntimeError(
-                f"Pièce jointe « {name} » illisible (base64 invalide) : {exc}"
-            )
-    else:
-        # Repli : endpoint Graph /attachments/{id}/$value (octets bruts).
-        raw = _graph_raw(f"{att_path}/$value")
+    # 2) Contenu : endpoint /$value (octets bruts). C'est la seule voie qui
+    #    fonctionne pour toute pièce jointe de type fichier ; on ne lit jamais
+    #    contentBytes (incompatible avec un $select sur la classe de base).
+    raw = _graph_raw(f"{att_path}/$value")
 
     if len(raw) > MAX_ATTACHMENT_BYTES:
         raise RuntimeError(
